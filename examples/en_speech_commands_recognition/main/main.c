@@ -15,6 +15,7 @@
 #include "esp_afe_sr_iface.h"
 #include "esp_afe_sr_models.h"
 #include "esp_mn_iface.h"
+#include "esp_mn_speech_commands.h"
 #include "esp_mn_models.h"
 #include "esp_board_init.h"
 #include "speech_commands_action.h"
@@ -56,8 +57,29 @@ void detect_Task(void *arg)
     printf("multinet:%s\n", mn_name);
     esp_mn_iface_t *multinet = esp_mn_handle_from_name(mn_name);
     model_iface_data_t *model_data = multinet->create(mn_name, 6000);
+    // Initialize the command system
+    ESP_ERROR_CHECK(esp_mn_commands_alloc(multinet, model_data));
     int mu_chunksize = multinet->get_samp_chunksize(model_data);
-    esp_mn_commands_update_from_sdkconfig(multinet, model_data); // Add speech commands from sdkconfig
+    // Clear existing speech commands
+    ESP_ERROR_CHECK(esp_mn_commands_clear());
+
+    // Add our custom voice commands
+    ESP_ERROR_CHECK(esp_mn_commands_add(1, "SPEED UP"));
+    ESP_ERROR_CHECK(esp_mn_commands_add(2, "SPEED DOWN"));
+    ESP_ERROR_CHECK(esp_mn_commands_add(3, "START"));
+    ESP_ERROR_CHECK(esp_mn_commands_add(4, "STOP"));
+    ESP_ERROR_CHECK(esp_mn_commands_add(5, "INCLINE UP"));
+    ESP_ERROR_CHECK(esp_mn_commands_add(6, "INCLINE DOWN"));
+
+    // Apply the new commands to MultiNet
+    esp_mn_error_t *cmd_errors = esp_mn_commands_update();
+
+    if (cmd_errors != NULL) {
+        for (int i = 0; i < cmd_errors->num; i++) {
+            printf("Invalid command ID: %d\n",
+                cmd_errors->phrases[i]->command_id);
+        }
+    }
     assert(mu_chunksize == afe_chunksize);
     //print active speech commands
     multinet->print_active_speech_commands(model_data);
@@ -93,8 +115,21 @@ void detect_Task(void *arg)
             if (mn_state == ESP_MN_STATE_DETECTED) {
                 esp_mn_results_t *mn_result = multinet->get_results(model_data);
                 for (int i = 0; i < mn_result->num; i++) {
-                    printf("TOP %d, command_id: %d, phrase_id: %d, string: %s, prob: %f\n", 
-                    i+1, mn_result->command_id[i], mn_result->phrase_id[i], mn_result->string, mn_result->prob[i]);
+                    int command_id = mn_result->command_id[i];
+
+                    const char *command_name = "UNKNOWN";
+
+                    switch (command_id) {
+                        case 1: command_name = "SPEED UP"; break;
+                        case 2: command_name = "SPEED DOWN"; break;
+                        case 3: command_name = "START"; break;
+                        case 4: command_name = "STOP"; break;
+                        case 5: command_name = "INCLINE UP"; break;
+                        case 6: command_name = "INCLINE DOWN"; break;
+                    }
+
+                    printf("RECOGNIZED COMMAND: %s | ID: %d | CONFIDENCE: %f\n",
+                        command_name, command_id, mn_result->prob[i]);
                 }
                 printf("-----------listening-----------\n");
             }
