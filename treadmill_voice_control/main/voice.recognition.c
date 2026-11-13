@@ -1,0 +1,441 @@
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <assert.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_err.h"
+#include "esp_log.h"
+#include "driver/i2s_std.h"
+#include "driver/gpio.h"
+
+#include "esp_afe_config.h"
+#include "esp_afe_sr_iface.h"
+#include "esp_afe_sr_models.h"
+#include "esp_mn_models.h"
+#include "esp_mn_speech_commands.h"
+#include "model_path.h"
+
+#define MIC_BCLK GPIO_NUM_4
+#define MIC_WS   GPIO_NUM_5
+#define MIC_DIN  GPIO_NUM_6
+#define LED_SPEED_UP GPIO_NUM_10
+#define LED_SPEED_DOWN GPIO_NUM_11
+#define LED_START GPIO_NUM_12
+#define LED_STOP GPIO_NUM_13
+#define LED_INCLINE_UP GPIO_NUM_14
+#define LED_INCLINE_DOWN GPIO_NUM_15
+
+static const char *TAG = "VOICE";
+
+static i2s_chan_handle_t rx_handle;
+static const esp_afe_sr_iface_t *afe_handle;
+static volatile int task_flag = 0;
+static volatile int wakeup_flag = 0;
+
+static srmodel_list_t *models;
+
+static void led_init(void)
+{
+    gpio_config_t io_conf = {
+        .pin_bit_mask =
+            (1ULL << LED_SPEED_UP) |
+            (1ULL << LED_SPEED_DOWN) |
+            (1ULL << LED_START) |
+            (1ULL << LED_STOP) |
+            (1ULL << LED_INCLINE_UP) |
+            (1ULL << LED_INCLINE_DOWN),
+
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE
+    };
+
+    ESP_ERROR_CHECK(gpio_config(&io_conf));
+
+    gpio_set_level(LED_SPEED_UP, 0);
+    gpio_set_level(LED_SPEED_DOWN, 0);
+    gpio_set_level(LED_START, 0);
+    gpio_set_level(LED_STOP, 0);
+    gpio_set_level(LED_INCLINE_UP, 0);
+    gpio_set_level(LED_INCLINE_DOWN, 0);
+
+    ESP_LOGI(TAG, "LED outputs initialized");
+}
+
+static const gpio_num_t led_pins[] = {
+    LED_SPEED_UP,
+    LED_SPEED_DOWN,
+    LED_START,
+    LED_STOP,
+    LED_INCLINE_UP,
+    LED_INCLINE_DOWN
+};
+
+static TaskHandle_t led_task_handle = NULL;
+
+static void led_Task(void *arg)
+{
+    while (1) {
+        uint32_t command_id = 0;
+
+        // Wait for a recognized command
+        xTaskNotifyWait(
+            0,
+            UINT32_MAX,
+            &command_id,
+            portMAX_DELAY
+        );
+
+        if (command_id >= 1 && command_id <= 6) {
+            gpio_num_t pin = led_pins[command_id - 1];
+
+            gpio_set_level(pin, 1);
+
+            vTaskDelay(pdMS_TO_TICKS(500));
+
+            gpio_set_level(pin, 0);
+        }
+    }
+}
+
+static void microphone_init(void)
+{
+    i2s_chan_config_t chan_cfg =
+        I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+
+    ESP_ERROR_CHECK(i2s_new_channel(
+        &chan_cfg, NULL, &rx_handle
+    ));
+
+    i2s_std_config_t std_cfg = {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(16000),
+
+        .slot_cfg =
+            I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(
+                I2S_DATA_BIT_WIDTH_32BIT,
+                I2S_SLOT_MODE_MONO
+            ),
+
+        .gpio_cfg = {
+            .mclk = I2S_GPIO_UNUSED,
+            .bclk = MIC_BCLK,
+            .ws = MIC_WS,
+            .dout = I2S_GPIO_UNUSED,
+            .din = MIC_DIN,
+            .invert_flags = {
+                .mclk_inv = false,
+                .bclk_inv = false,
+                .ws_inv = false
+            }
+        }
+    };
+
+    std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
+
+    ESP_ERROR_CHECK(i2s_channel_init_std_mode(
+        rx_handle, &std_cfg
+    ));
+
+    ESP_ERROR_CHECK(i2s_channel_enable(rx_handle));
+
+    ESP_LOGI(TAG, "INMP441 microphone initialized");
+}
+
+static void feed_Task(void *arg)
+{
+    esp_afe_sr_data_t *afe_data = arg;
+
+    int chunk_size =
+        afe_handle->get_feed_chunksize(afe_data);
+
+    int channels =
+        afe_handle->get_feed_channel_num(afe_data);
+
+    ESP_LOGI(TAG, "AFE feed chunk: %d", chunk_size);
+    ESP_LOGI(TAG, "AFE channels: %d", channels);
+
+    if (channels != 1) {
+        ESP_LOGE(TAG, "Expected one microphone channel");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    int32_t *raw_audio =
+        malloc(chunk_size * sizeof(int32_t));
+
+    int16_t *pcm_audio =
+        malloc(chunk_size * sizeof(int16_t));
+
+    assert(raw_audio && pcm_audio);
+
+    while (task_flag) {
+        size_t bytes_read = 0;
+
+        esp_err_t err = i2s_channel_read(
+            rx_handle,
+            raw_audio,
+            chunk_size * sizeof(int32_t),
+            &bytes_read,
+            portMAX_DELAY
+        );
+
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "I2S read failed");
+            continue;
+        }
+
+        if (bytes_read != chunk_size * sizeof(int32_t)) {
+            continue;
+        }
+
+        for (int i = 0; i < chunk_size; i++) {
+            pcm_audio[i] = (int16_t)(raw_audio[i] >> 16);
+        }
+
+        afe_handle->feed(afe_data, pcm_audio);
+    }
+
+    free(raw_audio);
+    free(pcm_audio);
+    vTaskDelete(NULL);
+}
+
+static void detect_Task(void *arg)
+{
+    esp_afe_sr_data_t *afe_data = arg;
+
+    char *mn_name = esp_srmodel_filter(
+        models, ESP_MN_PREFIX, ESP_MN_ENGLISH
+    );
+
+    if (!mn_name) {
+        ESP_LOGE(TAG, "English MultiNet model missing");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    ESP_LOGI(TAG, "MultiNet: %s", mn_name);
+
+    esp_mn_iface_t *multinet =
+        esp_mn_handle_from_name(mn_name);
+
+    model_iface_data_t *model_data =
+        multinet->create(mn_name, 6000);
+
+    assert(model_data);
+
+    ESP_ERROR_CHECK(
+        esp_mn_commands_alloc(multinet, model_data)
+    );
+
+    ESP_ERROR_CHECK(esp_mn_commands_clear());
+
+    ESP_ERROR_CHECK(esp_mn_commands_add(1, "SPmD cP"));
+    ESP_ERROR_CHECK(esp_mn_commands_add(2, "SPmD DtN"));
+    ESP_ERROR_CHECK(esp_mn_commands_add(3, "STnRT"));
+    ESP_ERROR_CHECK(esp_mn_commands_add(4, "STnP"));
+    ESP_ERROR_CHECK(esp_mn_commands_add(5, "gNKLiN cP"));
+    ESP_ERROR_CHECK(esp_mn_commands_add(6, "gNKLiN DtN"));
+
+    esp_mn_error_t *cmd_errors =
+        esp_mn_commands_update();
+
+    if (cmd_errors != NULL) {
+        for (int i = 0; i < cmd_errors->num; i++) {
+            ESP_LOGE(
+                TAG,
+                "Invalid command ID: %d",
+                cmd_errors->phrases[i]->command_id
+            );
+        }
+    }
+
+    int mn_chunk =
+        multinet->get_samp_chunksize(model_data);
+
+    int afe_chunk =
+        afe_handle->get_fetch_chunksize(afe_data);
+
+    ESP_LOGI(TAG, "MultiNet chunk: %d", mn_chunk);
+    ESP_LOGI(TAG, "AFE fetch chunk: %d", afe_chunk);
+
+    assert(mn_chunk == afe_chunk);
+
+    multinet->print_active_speech_commands(model_data);
+
+    ESP_LOGI(TAG, "Waiting for wake word");
+
+    while (task_flag) {
+        afe_fetch_result_t *res =
+            afe_handle->fetch(afe_data);
+
+        if (!res || res->ret_value == ESP_FAIL) {
+            ESP_LOGE(TAG, "AFE fetch failed");
+            break;
+        }
+
+        if (res->wakeup_state == WAKENET_DETECTED && !wakeup_flag) {
+            ESP_LOGI(TAG, "WAKEWORD DETECTED");
+            multinet->clean(model_data);
+            wakeup_flag = 1;
+
+            afe_handle->disable_wakenet(afe_data);
+            ESP_LOGI(TAG, "Waiting for command...");
+        }
+
+
+        if (!wakeup_flag) {
+            continue;
+        }
+
+esp_mn_state_t state =
+    multinet->detect(model_data, res->data);
+                if (state == ESP_MN_STATE_DETECTED) {
+            esp_mn_results_t *result =
+                multinet->get_results(model_data);
+
+            if (result != NULL && result->num > 0) {
+                int best_index = 0;
+
+                for (int i = 1; i < result->num; i++) {
+                    if (result->prob[i] > result->prob[best_index]) {
+                        best_index = i;
+                    }
+                }
+
+                int id = result->command_id[best_index];
+                float confidence = result->prob[best_index];
+
+                const char *name = "UNKNOWN";
+
+                switch (id) {
+                    case 1: name = "speed up"; break;
+                    case 2: name = "speed down"; break;
+                    case 3: name = "start"; break;
+                    case 4: name = "stop"; break;
+                    case 5: name = "incline up"; break;
+                    case 6: name = "incline down"; break;
+                }
+
+                ESP_LOGI(
+                    TAG,
+                    "RECOGNIZED: %s | ID: %d | CONFIDENCE: %.3f",
+                    name,
+                    id,
+                    confidence
+                );
+                if (id >= 1 && id <= 6 && led_task_handle != NULL) {
+                    xTaskNotify(
+                        led_task_handle,
+                        id,
+                        eSetValueWithOverwrite
+                    );
+                }
+            }
+
+            // Return to wake-word detection
+            multinet->clean(model_data);
+            afe_handle->enable_wakenet(afe_data);
+            wakeup_flag = 0;
+
+            ESP_LOGI(TAG, "Waiting for wake word");
+        }
+       if (state == ESP_MN_STATE_TIMEOUT) {
+    ESP_LOGI(TAG, "Command timeout");
+
+    multinet->clean(model_data);
+    afe_handle->enable_wakenet(afe_data);
+    wakeup_flag = 0;
+
+    ESP_LOGI(TAG, "Waiting for wake word");
+}
+    }
+
+    multinet->destroy(model_data);
+    vTaskDelete(NULL);
+}
+
+void app_main(void)
+{
+    ESP_LOGI(TAG, "Starting voice recognition");
+
+    models = esp_srmodel_init("model");
+    assert(models);
+
+    char *wn_name = esp_srmodel_filter(
+        models, ESP_WN_PREFIX, NULL
+    );
+
+    if (!wn_name) {
+        ESP_LOGE(
+            TAG,
+            "No WakeNet model found in model partition"
+        );
+        return;
+    }
+
+    ESP_LOGI(TAG, "WakeNet model: %s", wn_name);
+
+    afe_config_t *config = afe_config_init(
+        "M",
+        models,
+        AFE_TYPE_SR,
+        AFE_MODE_LOW_COST
+    );
+
+    config->aec_init = false;
+    config->se_init = false;
+    config->wakenet_init = true;
+    config->vad_init = true;
+    config->agc_init = true;
+    config->ns_init = true;
+
+    afe_handle = esp_afe_handle_from_config(config);
+
+    esp_afe_sr_data_t *afe_data =
+        afe_handle->create_from_config(config);
+
+    afe_config_free(config);
+
+    assert(afe_data);
+
+    microphone_init();
+
+    led_init();
+
+    BaseType_t led_created = xTaskCreate(
+        led_Task,
+        "led",
+        2048,
+        NULL,
+        3,
+        &led_task_handle
+    );
+    assert(led_created == pdPASS);
+
+    task_flag = 1;
+
+    xTaskCreatePinnedToCore(
+        detect_Task,
+        "detect",
+        8192,
+        afe_data,
+        5,
+        NULL,
+        1
+    );
+
+    xTaskCreatePinnedToCore(
+        feed_Task,
+        "feed",
+        8192,
+        afe_data,
+        5,
+        NULL,
+        0
+    );
+}
