@@ -10,6 +10,10 @@
 #include "esp_log.h"
 #include "driver/i2s_std.h"
 #include "driver/gpio.h"
+#include "esp_timer.h"
+#include <inttypes.h>
+
+
 
 #include "esp_afe_config.h"
 #include "esp_afe_sr_iface.h"
@@ -21,12 +25,13 @@
 #define MIC_BCLK GPIO_NUM_4
 #define MIC_WS   GPIO_NUM_5
 #define MIC_DIN  GPIO_NUM_6
-#define LED_SPEED_UP GPIO_NUM_10
-#define LED_SPEED_DOWN GPIO_NUM_11
-#define LED_START GPIO_NUM_12
-#define LED_STOP GPIO_NUM_13
-#define LED_INCLINE_UP GPIO_NUM_14
-#define LED_INCLINE_DOWN GPIO_NUM_15
+#define LED_START GPIO_NUM_15
+#define LED_STOP GPIO_NUM_17
+#define LED_SPEED_UP GPIO_NUM_8
+#define LED_SPEED_DOWN GPIO_NUM_3
+#define LED_INCLINE_UP GPIO_NUM_10
+#define LED_INCLINE_DOWN GPIO_NUM_12
+#define LED_WAKE GPIO_NUM_40
 
 static const char *TAG = "VOICE";
 
@@ -46,7 +51,8 @@ static void led_init(void)
             (1ULL << LED_START) |
             (1ULL << LED_STOP) |
             (1ULL << LED_INCLINE_UP) |
-            (1ULL << LED_INCLINE_DOWN),
+            (1ULL << LED_INCLINE_DOWN) |
+            (1ULL << LED_WAKE),
 
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
@@ -62,20 +68,22 @@ static void led_init(void)
     gpio_set_level(LED_STOP, 0);
     gpio_set_level(LED_INCLINE_UP, 0);
     gpio_set_level(LED_INCLINE_DOWN, 0);
-
+    gpio_set_level(LED_WAKE, 0);
     ESP_LOGI(TAG, "LED outputs initialized");
 }
 
 static const gpio_num_t led_pins[] = {
-    LED_SPEED_UP,
-    LED_SPEED_DOWN,
     LED_START,
     LED_STOP,
+    LED_SPEED_UP,
+    LED_SPEED_DOWN,
     LED_INCLINE_UP,
     LED_INCLINE_DOWN
 };
 
 static TaskHandle_t led_task_handle = NULL;
+
+static int64_t wake_time = 0;
 
 static void led_Task(void *arg)
 {
@@ -94,6 +102,16 @@ static void led_Task(void *arg)
             gpio_num_t pin = led_pins[command_id - 1];
 
             gpio_set_level(pin, 1);
+
+            int64_t led_time = esp_timer_get_time();
+
+            float led_response_ms = 
+                (led_time - wake_time) / 1000.0f;
+            
+            ESP_LOGI(TAG,
+            "LED ACTIVATED: Command ID: %lu | WAKE-TO-LED: %.1f ms",
+            (unsigned long)command_id,
+            led_response_ms);
 
             vTaskDelay(pdMS_TO_TICKS(500));
 
@@ -234,12 +252,12 @@ static void detect_Task(void *arg)
 
     ESP_ERROR_CHECK(esp_mn_commands_clear());
 
-    ESP_ERROR_CHECK(esp_mn_commands_add(1, "SPmD cP"));
-    ESP_ERROR_CHECK(esp_mn_commands_add(2, "SPmD DtN"));
-    ESP_ERROR_CHECK(esp_mn_commands_add(3, "STnRT"));
-    ESP_ERROR_CHECK(esp_mn_commands_add(4, "STnP"));
-    ESP_ERROR_CHECK(esp_mn_commands_add(5, "gNKLiN cP"));
-    ESP_ERROR_CHECK(esp_mn_commands_add(6, "gNKLiN DtN"));
+    ESP_ERROR_CHECK(esp_mn_commands_add(1, "STnRT"));
+    ESP_ERROR_CHECK(esp_mn_commands_add(2, "STnP"));
+    ESP_ERROR_CHECK(esp_mn_commands_add(3, "SPmD cP"));
+    ESP_ERROR_CHECK(esp_mn_commands_add(4, "SPmD SLbk"));
+    ESP_ERROR_CHECK(esp_mn_commands_add(5, "RdZ gNKLiN"));
+    ESP_ERROR_CHECK(esp_mn_commands_add(6, "Lbk"));
 
     esp_mn_error_t *cmd_errors =
         esp_mn_commands_update();
@@ -268,7 +286,6 @@ static void detect_Task(void *arg)
     multinet->print_active_speech_commands(model_data);
 
     ESP_LOGI(TAG, "Waiting for wake word");
-
     while (task_flag) {
         afe_fetch_result_t *res =
             afe_handle->fetch(afe_data);
@@ -279,9 +296,13 @@ static void detect_Task(void *arg)
         }
 
         if (res->wakeup_state == WAKENET_DETECTED && !wakeup_flag) {
+            wake_time = esp_timer_get_time();
+
             ESP_LOGI(TAG, "WAKEWORD DETECTED");
             multinet->clean(model_data);
             wakeup_flag = 1;
+
+            gpio_set_level(LED_WAKE, 1);
 
             afe_handle->disable_wakenet(afe_data);
             ESP_LOGI(TAG, "Waiting for command...");
@@ -295,6 +316,7 @@ static void detect_Task(void *arg)
 esp_mn_state_t state =
     multinet->detect(model_data, res->data);
                 if (state == ESP_MN_STATE_DETECTED) {
+                    int64_t detect_time = esp_timer_get_time();
             esp_mn_results_t *result =
                 multinet->get_results(model_data);
 
@@ -309,24 +331,26 @@ esp_mn_state_t state =
 
                 int id = result->command_id[best_index];
                 float confidence = result->prob[best_index];
+                float response_time_ms = (detect_time - wake_time) / 1000.0f;
 
                 const char *name = "UNKNOWN";
 
                 switch (id) {
-                    case 1: name = "speed up"; break;
-                    case 2: name = "speed down"; break;
-                    case 3: name = "start"; break;
-                    case 4: name = "stop"; break;
+                    case 1: name = "start"; break;
+                    case 2: name = "stop"; break;
+                    case 3: name = "speed up"; break;
+                    case 4: name = "speed down"; break;
                     case 5: name = "incline up"; break;
                     case 6: name = "incline down"; break;
                 }
 
                 ESP_LOGI(
                     TAG,
-                    "RECOGNIZED: %s | ID: %d | CONFIDENCE: %.3f",
+                    "RECOGNIZED: %s | ID: %d | CONFIDENCE: %.3f | WAKE-TO-RECOGNITION: %.1f ms",
                     name,
                     id,
-                    confidence
+                    confidence,
+                    response_time_ms
                 );
                 if (id >= 1 && id <= 6 && led_task_handle != NULL) {
                     xTaskNotify(
@@ -338,6 +362,8 @@ esp_mn_state_t state =
             }
 
             // Return to wake-word detection
+            gpio_set_level(LED_WAKE, 0);
+
             multinet->clean(model_data);
             afe_handle->enable_wakenet(afe_data);
             wakeup_flag = 0;
@@ -346,6 +372,8 @@ esp_mn_state_t state =
         }
        if (state == ESP_MN_STATE_TIMEOUT) {
     ESP_LOGI(TAG, "Command timeout");
+
+    gpio_set_level(LED_WAKE, 0);
 
     multinet->clean(model_data);
     afe_handle->enable_wakenet(afe_data);
@@ -360,7 +388,7 @@ esp_mn_state_t state =
 }
 
 void app_main(void)
-{
+{ 
     ESP_LOGI(TAG, "Starting voice recognition");
 
     models = esp_srmodel_init("model");
@@ -391,14 +419,17 @@ void app_main(void)
     config->se_init = false;
     config->wakenet_init = true;
     config->vad_init = true;
-    config->agc_init = true;
+    config->agc_init = false;
     config->ns_init = true;
+    config->vad_mode = VAD_MODE_2;
+    config->vad_min_speech_ms = 128;
+    config->vad_min_noise_ms = 1000;
 
     afe_handle = esp_afe_handle_from_config(config);
 
     esp_afe_sr_data_t *afe_data =
         afe_handle->create_from_config(config);
-
+    
     afe_config_free(config);
 
     assert(afe_data);
