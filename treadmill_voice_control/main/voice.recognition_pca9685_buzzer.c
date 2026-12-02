@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <assert.h>
+#include <stdbool.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -24,13 +25,15 @@
 #include "model_path.h"
 #include "driver/ledc.h"
 
+#define SERVO_TEST_MODE 0
+
 #define MIC_BCLK GPIO_NUM_4
 #define MIC_WS   GPIO_NUM_5
 #define MIC_DIN  GPIO_NUM_6
 #define SERVO_FREQ_HZ 50
 #define SERVO_NEUTRAL_US 1500
-#define SERVO_UP_US 500
-#define SERVO_DOWN_US 2500
+#define SERVO_UP_US 2500
+#define SERVO_DOWN_US 500
 #define SERVO_PRESS_MS 1000
 #define SERVO_SETTLE_MS 1000
 #define PCA_SDA GPIO_NUM_8
@@ -41,9 +44,20 @@
 #define PCA_PRESCALE 0xFE
 #define PCA_LED0_ON_L 0x06
 #define BUZZER GPIO_NUM_40
+#define POWER_LED GPIO_NUM_7
+#define LED_BLINK_INTERVAL_US 250000
+//wake word detected
 #define BUZZER_MS 150
 #define BUZZER_FREQ_HZ 2000
-#define POWER_LED GPIO_NUM_7
+#define BUZZER_WAKE_DUTY 512
+//command recgonized
+#define BUZZER_SUCCESS_FREQ_HZ 3000
+#define BUZZER_SUCCESS_MS 150
+#define BUZZER_SUCCESS_DUTY 512
+//command timeout
+#define BUZZER_TIMEOUT_DUTY 256
+#define BUZZER_TIMEOUT_MS 250
+#define BUZZER_TIMEOUT_FREQ_HZ 1000
 
 
 static const char *TAG = "VOICE";
@@ -58,12 +72,69 @@ static srmodel_list_t *models;
 static i2c_master_bus_handle_t pca_bus;
 static i2c_master_dev_handle_t pca_dev;
 
+static esp_timer_handle_t led_timer;
+static bool led_state = true;
+static bool led_blinking = false;
+static portMUX_TYPE led_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static void led_blink_callback(void *arg)
+{
+    portENTER_CRITICAL(&led_lock);
+
+    if (led_blinking) {
+        led_state = !led_state;
+        gpio_set_level(POWER_LED, led_state);
+    }
+
+    portEXIT_CRITICAL(&led_lock);
+}
+
 static void power_led_init(void)
 {
     gpio_reset_pin(POWER_LED);
     gpio_set_direction(POWER_LED, GPIO_MODE_OUTPUT);
     gpio_set_level(POWER_LED, 1);
+
+    const esp_timer_create_args_t led_timer_args = {
+        .callback = led_blink_callback,
+        .name = "led_blink"
+    };
+
+    ESP_ERROR_CHECK(
+        esp_timer_create(&led_timer_args, &led_timer)
+    );
 }
+
+static void led_blink_start(void)
+{
+    portENTER_CRITICAL(&led_lock);
+    led_blinking = true;
+    portEXIT_CRITICAL(&led_lock);
+
+    if (!esp_timer_is_active(led_timer)) {
+        ESP_ERROR_CHECK(
+            esp_timer_start_periodic(
+                led_timer, LED_BLINK_INTERVAL_US
+            )
+        );
+    }
+}
+
+static void led_blink_stop(void)
+{
+    portENTER_CRITICAL(&led_lock);
+
+    led_blinking = false;
+    led_state = true;
+    gpio_set_level(POWER_LED, 1);
+
+    portEXIT_CRITICAL(&led_lock);
+
+    if (esp_timer_is_active(led_timer)) {
+        ESP_ERROR_CHECK(esp_timer_stop(led_timer));
+    }
+}
+
 
 static void pca_write(uint8_t reg, uint8_t value)
     {
@@ -127,22 +198,34 @@ static void buzzer_off(void *arg)
     ));
 }
 
-static void buzzer_beep(void)
+static void buzzer_beep(uint32_t frequency,
+                        uint32_t duty,
+                        uint32_t duration_ms)
 {
     if (esp_timer_is_active(buzzer_timer)) {
         ESP_ERROR_CHECK(esp_timer_stop(buzzer_timer));
     }
 
+    ESP_ERROR_CHECK(ledc_set_freq(
+        LEDC_LOW_SPEED_MODE,
+        LEDC_TIMER_0,
+        frequency
+    ));
+
     ESP_ERROR_CHECK(ledc_set_duty(
-        LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 512
+        LEDC_LOW_SPEED_MODE,
+        LEDC_CHANNEL_0,
+        duty
     ));
 
     ESP_ERROR_CHECK(ledc_update_duty(
-        LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0
+        LEDC_LOW_SPEED_MODE,
+        LEDC_CHANNEL_0
     ));
 
     ESP_ERROR_CHECK(esp_timer_start_once(
-        buzzer_timer, BUZZER_MS * 1000ULL
+        buzzer_timer,
+        duration_ms * 1000ULL
     ));
 }
 
@@ -429,7 +512,13 @@ static void detect_Task(void *arg)
             multinet->clean(model_data);
             wakeup_flag = 1;
 
-            buzzer_beep();
+            buzzer_beep(
+                BUZZER_FREQ_HZ,
+                BUZZER_WAKE_DUTY,
+                BUZZER_MS
+            );
+
+            led_blink_start();
 
             afe_handle->disable_wakenet(afe_data);
             ESP_LOGI(TAG, "Waiting for command...");
@@ -443,6 +532,7 @@ static void detect_Task(void *arg)
 esp_mn_state_t state =
     multinet->detect(model_data, res->data);
                 if (state == ESP_MN_STATE_DETECTED) {
+                    led_blink_stop();
                     int64_t detect_time = esp_timer_get_time();
             esp_mn_results_t *result =
                 multinet->get_results(model_data);
@@ -479,17 +569,34 @@ esp_mn_state_t state =
                     confidence,
                     response_time_ms
                 );
-                if (id >= 1 && id <= 6 && servo_task_handle != NULL) {
-                    xTaskNotify(
-                        servo_task_handle,
-                        id,
-                        eSetValueWithOverwrite
-                    );
-                }
-            }
+               if (id >= 1 && id <= 6) {
+
+                #if !SERVO_TEST_MODE
+                    if (servo_task_handle != NULL) {
+                        xTaskNotify(
+                            servo_task_handle,
+                            id,
+                            eSetValueWithOverwrite
+                        );
+
+                        buzzer_beep(
+                            BUZZER_SUCCESS_FREQ_HZ,
+                            BUZZER_SUCCESS_DUTY,
+                            BUZZER_SUCCESS_MS
+                        );
+}
+#else
+    buzzer_beep(
+        BUZZER_SUCCESS_FREQ_HZ,
+        BUZZER_SUCCESS_DUTY,
+        BUZZER_SUCCESS_MS
+    );
+#endif
+}           
+}
 
             // Return to wake-word detection
-            
+        
 
             multinet->clean(model_data);
             afe_handle->enable_wakenet(afe_data);
@@ -500,8 +607,13 @@ esp_mn_state_t state =
        if (state == ESP_MN_STATE_TIMEOUT) {
     ESP_LOGI(TAG, "Command timeout");
 
-    
+    led_blink_stop();
 
+    buzzer_beep(
+        BUZZER_TIMEOUT_FREQ_HZ,
+        BUZZER_TIMEOUT_DUTY,
+        BUZZER_TIMEOUT_MS
+    );
     multinet->clean(model_data);
     afe_handle->enable_wakenet(afe_data);
     wakeup_flag = 0;
@@ -562,10 +674,12 @@ void app_main(void)
     assert(afe_data);
 
     microphone_init();
-
+    #if !SERVO_TEST_MODE
     servo_init();
+    #endif
     buzzer_init();
 
+    #if !SERVO_TEST_MODE
     BaseType_t servo_created = xTaskCreate(
         servo_Task,
         "servo",
@@ -575,6 +689,7 @@ void app_main(void)
         &servo_task_handle
     );
     assert(servo_created == pdPASS);
+    #endif
 
     task_flag = 1;
 
