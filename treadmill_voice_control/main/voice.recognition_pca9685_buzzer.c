@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <assert.h>
 #include <stdbool.h>
+#include <math.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -93,8 +94,60 @@ static void power_led_init(void)
 {
     gpio_reset_pin(POWER_LED);
     gpio_set_direction(POWER_LED, GPIO_MODE_OUTPUT);
+
+    // Configure PWM for startup fade
+    ledc_timer_config_t led_timer_cfg = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .timer_num = LEDC_TIMER_1,
+        .duty_resolution = LEDC_TIMER_10_BIT,
+        .freq_hz = 5000,
+        .clk_cfg = LEDC_AUTO_CLK
+    };
+
+    ESP_ERROR_CHECK(ledc_timer_config(&led_timer_cfg));
+
+    ledc_channel_config_t led_channel_cfg = {
+        .gpio_num = POWER_LED,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_1,
+        .timer_sel = LEDC_TIMER_1,
+        .duty = 0,
+        .hpoint = 0
+    };
+
+    ESP_ERROR_CHECK(ledc_channel_config(&led_channel_cfg));
+
+    // Gradually increase brightness
+    for (int step = 0; step <= 100; step++) {
+
+    float progress = step / 100.0f;
+
+    uint32_t duty = (uint32_t)(
+        1023.0f * powf(progress, 2.5f)
+    );
+
+    ESP_ERROR_CHECK(ledc_set_duty(
+        LEDC_LOW_SPEED_MODE,
+        LEDC_CHANNEL_1,
+        duty
+    ));
+
+    ESP_ERROR_CHECK(ledc_update_duty(
+        LEDC_LOW_SPEED_MODE,
+        LEDC_CHANNEL_1
+    ));
+
+    vTaskDelay(pdMS_TO_TICKS(40));
+}
+
+    // Stop PWM and return to normal GPIO control
+    ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, 1);
+
+    gpio_reset_pin(POWER_LED);
+    gpio_set_direction(POWER_LED, GPIO_MODE_OUTPUT);
     gpio_set_level(POWER_LED, 1);
 
+    // Initialize existing blinking timer
     const esp_timer_create_args_t led_timer_args = {
         .callback = led_blink_callback,
         .name = "led_blink"
@@ -202,6 +255,11 @@ static void buzzer_beep(uint32_t frequency,
                         uint32_t duty,
                         uint32_t duration_ms)
 {
+    ESP_LOGI(TAG, "BUZZER: Frequency=%lu, Duty=%lu, Duration=%lu",
+         (unsigned long)frequency,
+         (unsigned long)duty,
+         (unsigned long)duration_ms);
+
     if (esp_timer_is_active(buzzer_timer)) {
         ESP_ERROR_CHECK(esp_timer_stop(buzzer_timer));
     }
